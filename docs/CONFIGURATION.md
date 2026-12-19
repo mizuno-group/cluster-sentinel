@@ -331,9 +331,28 @@ periodにはduration（`"14d"`、`"6h"`）のほか、
 
 容量の目安。実測で5ホストあたり約10 KB/s、ホスト1台あたり
 1日約170 MBです。既定の14日保持ならホストあたり約2.4 GBで頭打ちになります。
+database全体の大きさはホスト数に比例します。
+16ホストで14日保持なら約40 GBになり、実際にその大きさに達した例があります。
+
+10ホストを超える構成では、`observations`を2〜3日程度に短くすることを推奨します。
+16ホストで3日保持なら約8 GBです。
+障害の調査に使うincidentと、その根拠として参照されているobservationは、
+`observations`を短くしても残ります。
+
+```toml
+[retention]
+observations = "3d"
+```
 
 pruneは空きページを再利用可能にしますが、ファイルサイズは縮みません。
 保持期間を下げた直後に領域を返したい場合は`sentinel prune --vacuum`を使います。
+大きくなったdatabaseで保持期間を初めて短くするときは、controllerを停止してから
+`sentinel prune --vacuum`を実行してください。
+手順は[`OPERATIONS.md`](OPERATIONS.md)の「`database is locked`が出て、障害の記録が更新されない」にあります。
+
+pruneはobservationとstate transitionを一定件数（2000件）ずつに分けて削除し、
+分割した削除の間で少し待ちます。
+controllerの診断や観測の保存が、pruneの間も書き込めるようにするためです。
 
 ### `[tls]`
 

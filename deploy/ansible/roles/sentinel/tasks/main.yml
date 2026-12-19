@@ -10,6 +10,8 @@
   delegate_to: localhost
   become: true
   run_once: true
+  check_mode: false
+  no_log: true
   register: sentinel_controller_config_json
   changed_when: false
   # Reported rather than raised, so the next task can say what went wrong
@@ -86,6 +88,7 @@
       - sentinel_environment | length > 0
       - "'CHANGE-ME' not in sentinel_environment"
       - sentinel_controller_address | length > 0
+      - sentinel_ssh_port is none or (sentinel_ssh_port | string is match('^[0-9]+$') and 1 <= sentinel_ssh_port | int <= 65535)
       - "'CHANGE-ME' not in sentinel_controller_address"
     fail_msg: >-
       sentinel_environment と sentinel_controller_address を設定してください
@@ -118,57 +121,40 @@
 
 - name: What is installed already, if anything
   ansible.builtin.command: "{{ sentinel_binary_path }} version"
+  check_mode: false
   register: sentinel_installed
   changed_when: false
   failed_when: false
 
-- name: Fetch the release binary
+- name: Compare the exact installed release with the requested release
+  ansible.builtin.set_fact:
+    sentinel_download_required: >-
+      {{ sentinel_installed.rc != 0 or
+         sentinel_installed.stdout_lines | default([]) | first | default('') !=
+         'sentinel ' ~ (sentinel_version | regex_replace('^v', '')) }}
+
+- name: Report the selected release and stop before any agent changes in preview
+  ansible.builtin.debug:
+    msg: "{{ sentinel_version }} on {{ sentinel_artefact }}, download required={{ sentinel_download_required }}"
+  when: ansible_check_mode
+
+- name: End the agent preview before reading or copying credentials
+  ansible.builtin.meta: end_host
+  when: ansible_check_mode
+
+- name: Install the verified release atomically and keep the previous binary
   ansible.builtin.get_url:
-    url: >-
-      https://github.com/{{ sentinel_repo }}/releases/download/{{ sentinel_version }}/{{ sentinel_artefact }}
-    dest: "{{ sentinel_download_dir }}/{{ sentinel_artefact }}"
-    mode: "0755"
-  # The tag carries a leading `v` and `sentinel version` does not, so this
-  # compares the numbers. Without the strip the test never matched and every
-  # run downloaded the binary again.
-  when: sentinel_version | regex_replace('^v', '') not in (sentinel_installed.stdout | default(''))
-  register: sentinel_download
-
-- name: Fetch its checksum
-  ansible.builtin.get_url:
-    url: >-
-      https://github.com/{{ sentinel_repo }}/releases/download/{{ sentinel_version }}/{{ sentinel_artefact }}.sha256
-    dest: "{{ sentinel_download_dir }}/{{ sentinel_artefact }}.sha256"
-    mode: "0644"
-  when: sentinel_download.changed
-
-# Downloading over TLS says the file came from GitHub. The checksum says it is
-# the file GitHub built, which is the claim that matters.
-- name: The download matches its checksum
-  ansible.builtin.command:
-    cmd: "sha256sum -c {{ sentinel_artefact }}.sha256"
-    chdir: "{{ sentinel_download_dir }}"
-  when: sentinel_download.changed
-  changed_when: false
-
-- name: Install the binary
-  ansible.builtin.copy:
-    src: "{{ sentinel_download_dir }}/{{ sentinel_artefact }}"
+    url: "{{ sentinel_release_url }}/{{ sentinel_artefact }}"
+    checksum: "sha256:{{ sentinel_release_url }}/{{ sentinel_artefact }}.sha256"
     dest: "{{ sentinel_binary_path }}"
-    remote_src: true
     mode: "0755"
     owner: root
     group: root
-  when: sentinel_download.changed
+    backup: true
+  vars:
+    sentinel_release_url: "https://github.com/{{ sentinel_repo }}/releases/download/{{ sentinel_version }}"
+  when: sentinel_download_required | bool
   notify: Restart sentinel-agent
-
-- name: Remove the downloaded files
-  ansible.builtin.file:
-    path: "{{ sentinel_download_dir }}/{{ item }}"
-    state: absent
-  loop:
-    - "{{ sentinel_artefact }}"
-    - "{{ sentinel_artefact }}.sha256"
 
 # Before `install`, so the files it writes can be handed straight over.
 - name: What is installed now
@@ -195,6 +181,7 @@
   ansible.builtin.assert:
     that:
       - installed_version is version(sentinel_minimum_version, ">=")
+      - installed_version == (sentinel_version | regex_replace('^v', ''))
     fail_msg: >-
       {{ sentinel_binary_path }} is {{ installed_version }}, and this role needs
       {{ sentinel_minimum_version }} or newer. Set sentinel_version to a release
@@ -240,6 +227,8 @@
   ansible.builtin.template:
     src: config.toml.j2
     dest: "{{ sentinel_config_dir }}/config.toml"
+    backup: true
+    validate: "{{ sentinel_binary_path }} --config %s config check"
     owner: "{{ sentinel_user }}"
     group: "{{ sentinel_user }}"
     mode: "0640"
@@ -283,6 +272,9 @@
     state: started
     enabled: true
     daemon_reload: true
+
+- name: Apply pending restarts before inspecting the agent
+  ansible.builtin.meta: flush_handlers
 
 # The address is the one thing this role cannot get right on its own, so it is
 # reported rather than assumed.

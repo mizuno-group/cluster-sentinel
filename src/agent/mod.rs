@@ -205,6 +205,8 @@ pub struct Agent {
     registered_flag: Arc<std::sync::atomic::AtomicBool>,
     /// GPUs the probe has actually seen, if it has run.
     observed_gpu_count: Option<u64>,
+    /// The last count acknowledged by the controller, including an unknown initial count.
+    registered_gpu_count: Option<u64>,
     /// SSH port, when the operator has stated one explicitly.
     ssh_port: Option<u16>,
     /// The port this agent's own health endpoint listens on.
@@ -267,6 +269,7 @@ impl Agent {
             started_at: std::time::Instant::now(),
             registered_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             observed_gpu_count: None,
+            registered_gpu_count: None,
             ssh_port: config.agent.ssh_port,
             rpc_port: config
                 .agent
@@ -501,6 +504,7 @@ impl Agent {
     pub async fn register(&mut self) -> Result<(), ClientError> {
         match self.client.register(&self.registration()).await {
             Ok(response) => {
+                self.registered_gpu_count = self.observed_gpu_count;
                 self.set_registered(true);
                 self.status.agent_id = Some(response.agent_id);
                 self.status.session_id = Some(response.session_id);
@@ -523,8 +527,16 @@ impl Agent {
         }
     }
 
-    /// Send a heartbeat, re-registering if the controller asks.
+    fn hardware_changed(&self) -> bool {
+        self.observed_gpu_count != self.registered_gpu_count
+    }
+
+    /// Refresh inventory on a new measured count, including the first sample.
+    /// A failed registration leaves the change pending for the next tick.
     pub async fn heartbeat(&mut self) -> Result<(), ClientError> {
+        if self.hardware_changed() {
+            return self.register().await;
+        }
         let (Some(agent_id), Some(session_id)) = (self.status.agent_id, self.status.session_id) else {
             return self.register().await;
         };
@@ -819,6 +831,20 @@ mod tests {
             hardware["gpus"].is_null(),
             "an uncounted GPU host must not claim zero: {hardware}"
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_new_observed_count_requires_a_registration_refresh() {
+        let mut agent = agent_with(FakeInspector::bare(), "127.0.0.1:1").await;
+        assert!(!agent.hardware_changed());
+        agent.observed_gpu_count = Some(4);
+        assert!(agent.hardware_changed());
+        assert!(agent.heartbeat().await.is_err());
+        assert!(agent.hardware_changed());
+        agent.registered_gpu_count = Some(4);
+        assert!(!agent.hardware_changed());
+        agent.observed_gpu_count = Some(3);
+        assert!(agent.hardware_changed());
     }
 
     #[tokio::test]

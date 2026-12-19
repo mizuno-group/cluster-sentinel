@@ -16,7 +16,7 @@
 ## 導入
 
 Rustツールチェインは不要です。
-[Releases](https://github.com/Lzh-Function/cluster-sentinel/releases) の
+[Releases](https://github.com/mizuno-group/cluster-sentinel/releases) の
 静的リンクバイナリ（x86_64 / aarch64）を配置します。
 
 ```bash
@@ -587,6 +587,75 @@ sudo -u sentinel sentinel entity observations host/ノード名 --probe sentinel
 観測が`ok`でも、そのノードのほかの検査結果がcontrollerに届いているとは限りません。
 調査時は、観測の日時、送信待ちの件数、controllerのログを併せて確認してください。
 
+### `database is locked`が出て、障害の記録が更新されない
+
+次のような症状が同時に出ます。
+
+* controllerのログに、1時間ごとに`pruned records past their retention period`が出る。
+  `elapsed_ms`が数万（数十秒以上）になっている
+* そのころに`diagnosis pass failed: database error: (code: 5) database is locked`や
+  `discovery cycle failed: database is locked`が出る
+* `acquired connection, but time to acquire exceeded slow threshold`という警告が出る
+* `sentinel status`や`sentinel audit`で、観測の最新時刻を求めるSQLが
+  `slow statement`として数秒かかる
+* `sentinel incident list`の障害が古いまま更新されず、解決もされない。通知も届かない
+* `/var/lib/sentinel/sentinel.db`が数十GBある
+
+原因は、databaseが大きくなりすぎたことです。
+observationは1ホストあたり1日約170 MB増えるため、16ホストで14日保持すると約40 GBになります。
+v1.0.7までのpruneは、1回の削除を1つのトランザクションで実行していました。
+大きなdatabaseではwrite lockを数十秒持ち続けるため、
+待ち時間（10秒）を超えた診断や検出の処理が`database is locked`で失敗します。
+診断が失敗し続けると、障害の記録が更新されません。
+
+現在のバージョンでは、pruneを2000件ずつに分けて実行し、
+診断と検出もlockで失敗したときに数回やり直します。
+それでも、databaseを適切な大きさに戻すには次の手順が必要です。
+
+1. 中央ノードの設定ファイル（`/etc/sentinel/config.toml`）で、observationの保持期間を短くします。
+   10ホストを超える構成では2〜3日程度が目安です。
+
+   ```toml
+   [retention]
+   observations = "3d"
+   ```
+
+2. controllerを停止し、監視状態を初期化します。
+   更新が止まっていた古い障害は「初期化で終了」として履歴に残ります。
+
+   ```bash
+   sudo systemctl stop sentinel-controller
+   sudo -u sentinel sentinel state reset
+   ```
+
+3. 古い記録を削除し、領域をOSに返します。
+   削除する件数が多いと、数十分以上かかることがあります。
+   `--vacuum`はdatabaseを書き直すため、整理後のdatabaseと同じくらいの空き容量が必要です。
+
+   ```bash
+   df -h /var/lib/sentinel
+   sudo -u sentinel sentinel prune --vacuum
+   ```
+
+4. controllerを起動します。
+
+   ```bash
+   sudo systemctl start sentinel-controller
+   ```
+
+5. 直ったことを確かめます。
+   `database is locked`が出ないこと、pruneの`elapsed_ms`が短いこと、
+   新しい観測から状態と障害が判定し直されていることを確認してください。
+
+   ```bash
+   ls -lh /var/lib/sentinel/sentinel.db
+   sudo journalctl -u sentinel-controller --since "1 hour ago" --no-pager | grep -E "locked|pruned|failed"
+   sudo -u sentinel sentinel status
+   sudo -u sentinel sentinel incident list
+   ```
+
+agentは、controllerが止まっている間の観測をspoolに保存し、起動後に再送します。
+
 ### 通知が来ない
 
 まずmaintenance windowを疑ってください。`sentinel status`の末尾に
@@ -675,14 +744,26 @@ sentinel prune --observations 3d --vacuum # この 1 回だけ保持期間を短
 
 `--dry-run`の件数は実際のDELETEを実行してrollbackしたものです。
 別のCOUNTクエリではないため、本番と食い違うことはありません。
+ただし、rollbackできるように全体を1つのトランザクションで実行するため、
+終わるまでwrite lockを保持します。
+大きなdatabaseで`--dry-run`を使う場合は、controllerを停止してから実行してください。
 
 pruneはファイルサイズを縮めません。空きページは新しい記録に再利用されるため
 増加は止まりますが、領域をOSに返すには`--vacuum`が必要です
 （database全体を書き直すため自動では実行しません）。
 
-数か月分が溜まったdatabaseに対する最初の1回は時間がかかり、
-その間write lockを保持します。agentはspoolで耐えますが、
-`sentinel prune`を使って任意のタイミングで実施することを推奨します。
+pruneはobservationとstate transitionを2000件ずつに分けて削除します。
+分割した削除はそれぞれ別のトランザクションで、間に100 msずつ待ちます。
+write lockを持つのは1回の削除の間だけなので、pruneの最中も
+controllerの診断や観測の保存は書き込めます。
+
+それでも、数か月分が溜まったdatabaseに対する最初の1回は時間がかかります。
+保持期間を大きく短くするときは、controllerを停止して`sentinel prune --vacuum`で
+実施することを推奨します。
+手順は「`database is locked`が出て、障害の記録が更新されない」を参照してください。
+
+ホストが多い構成では、既定の14日保持でもdatabaseが数十GBになります。
+10ホストを超える構成では、`[retention] observations`を2〜3日程度に短くしてください。
 
 削除されないもの: openなincident（年齢に関わらず）、
 保存されているincident / diagnosisが参照しているobservation、

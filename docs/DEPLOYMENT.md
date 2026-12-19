@@ -9,7 +9,7 @@ TLS、複数NIC、非標準ポートなど、本番構成で必要になる設�
 > （TLS、非標準ポート、複数NIC、段階的導入など）。
 
 Rustツールチェインは不要です。配布物は静的リンクされた単一バイナリで、
-[Releases](https://github.com/Lzh-Function/cluster-sentinel/releases) から
+[Releases](https://github.com/mizuno-group/cluster-sentinel/releases) から
 取得したものをコピーするだけです。
 
 前提として、Sentinelは監視対象を一切変更しません。
@@ -135,18 +135,18 @@ agentを置かないホストには不要です。
 
 ### 3.1 ダウンロード
 
-[Releases](https://github.com/Lzh-Function/cluster-sentinel/releases) から、
+[Releases](https://github.com/mizuno-group/cluster-sentinel/releases) から、
 そのホストのアーキテクチャに合うものを取得します。
 
 ```bash
 # x86_64
-curl -fsSLO https://github.com/Lzh-Function/cluster-sentinel/releases/latest/download/sentinel-x86_64-unknown-linux-musl
-curl -fsSLO https://github.com/Lzh-Function/cluster-sentinel/releases/latest/download/sentinel-x86_64-unknown-linux-musl.sha256
+curl -fsSLO https://github.com/mizuno-group/cluster-sentinel/releases/latest/download/sentinel-x86_64-unknown-linux-musl
+curl -fsSLO https://github.com/mizuno-group/cluster-sentinel/releases/latest/download/sentinel-x86_64-unknown-linux-musl.sha256
 sha256sum -c sentinel-x86_64-unknown-linux-musl.sha256
 
 # ARM64
-curl -fsSLO https://github.com/Lzh-Function/cluster-sentinel/releases/latest/download/sentinel-aarch64-unknown-linux-musl
-curl -fsSLO https://github.com/Lzh-Function/cluster-sentinel/releases/latest/download/sentinel-aarch64-unknown-linux-musl.sha256
+curl -fsSLO https://github.com/mizuno-group/cluster-sentinel/releases/latest/download/sentinel-aarch64-unknown-linux-musl
+curl -fsSLO https://github.com/mizuno-group/cluster-sentinel/releases/latest/download/sentinel-aarch64-unknown-linux-musl.sha256
 sha256sum -c sentinel-aarch64-unknown-linux-musl.sha256
 ```
 

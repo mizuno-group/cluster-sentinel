@@ -204,7 +204,7 @@ ansible-playbook -i inventory.ini site.yml
 ansible-playbook -i inventory.ini site.yml --limit node02
 ```
 
-`--check`を付けると、何も変更せずに差分だけ確認できます。
+`--check` validates the controller and target settings and reports the planned release. It stops before agent changes or credential distribution.
 
 ## このロールがすること
 
@@ -234,10 +234,10 @@ ansible-playbook -i inventory.ini site.yml --limit node02
 | `sentinel_environment` | *(必須)* | controllerと一致させる |
 | `sentinel_controller_address` | *(必須)* | `host:port` |
 | `sentinel_interface` | *(未設定)* | クラスタ内通信のNIC名 |
+| `sentinel_ssh_port` | `null` | Advertised SSH port (1–65535). Omit for automatic discovery. |
 | `sentinel_roles` | `[]` | UI上のグループ分け |
 | `sentinel_observer` | `false` | このホストをpeer observerにするか |
 | `sentinel_token_source` | `/etc/sentinel/token` | controller上のcredential |
-| `sentinel_download_dir` | `/tmp` | 一時ファイルの置き場 |
 
 ## 何度実行しても同じ結果になります
 
@@ -359,7 +359,7 @@ sudo -u sentinel sentinel peers
 ```bash
 cd /path/to/cluster-sentinel
 git pull --ff-only
-./deploy/update.sh v1.0.7 -- -K
+./deploy/update.sh v1.0.8 -- -K
 ```
 
 Vaultを使っている場合は`-- --ask-vault-pass -K`、
@@ -373,7 +373,7 @@ Ansibleを直接実行する場合は、先に中央ノードを更新してか�
 agentの設定ファイルはテンプレートから書き直すため、変更はAnsibleインベントリやgroup_varsに記載してください。
 
 ```bash
-ansible-playbook -i inventory.ini site.yml -K -e sentinel_version=v1.0.7
+ansible-playbook -i inventory.ini site.yml -K -e sentinel_version=v1.0.8
 ```
 
 controllerを先に更新してください。protocol versionが同じであれば

@@ -15,7 +15,7 @@ use sentinel::diagnosis::{Confidence, Diagnosis};
 use sentinel::entity::{DiscoverySource, EntityId, EntityKey, EntityType, ManagedEntity};
 use sentinel::incident::{Incident, Severity};
 use sentinel::observation::{Observation, ProbeStatus};
-use sentinel::persistence::{PruneMode, SqliteStore};
+use sentinel::persistence::{PruneBatching, PruneMode, SqliteStore};
 use sentinel::state::{Health, StateComponent, StateTransition};
 use sentinel::time::{now, Timestamp};
 
@@ -296,4 +296,332 @@ async fn the_defaults_bound_the_database() {
     assert!(config.retention.enabled);
     assert!(!config.retention.observations.is_forever());
     assert!(config.retention.interval <= Duration::from_secs(24 * 3600));
+}
+
+// ---------------------------------------------------------------------------
+// Batched pruning.
+//
+// Pruning used to be one statement per class inside one transaction. On a
+// 40 GB production database that held the write lock for about 86 seconds an
+// hour, the controller's own diagnosis and discovery passes failed with
+// `database is locked`, and incidents stopped being updated. The batched
+// version must delete exactly what the old statements deleted, and must let
+// other writers in while it works.
+// ---------------------------------------------------------------------------
+
+/// The single-statement observation prune that batching replaced, kept here
+/// verbatim as the reference the batched version is checked against.
+const REFERENCE_OBSERVATIONS: &str = "WITH keep AS (
+         SELECT target_entity_id AS eid, MIN(finished_at) AS keep_from
+         FROM (
+             SELECT target_entity_id, finished_at,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY target_entity_id
+                        ORDER BY finished_at DESC, id DESC
+                    ) AS rn
+             FROM observations
+         )
+         WHERE rn <= ?2
+         GROUP BY target_entity_id
+     )
+     DELETE FROM observations
+     WHERE finished_at < ?1
+       AND finished_at < COALESCE(
+             (SELECT keep_from FROM keep WHERE eid = target_entity_id), ?1)
+       AND id NOT IN (SELECT observation_id FROM diagnosis_evidence)
+       AND id NOT IN (SELECT observation_id FROM incident_evidence)";
+
+/// The single-statement transition prune that batching replaced.
+const REFERENCE_TRANSITIONS: &str = "WITH keep AS (
+         SELECT entity_id AS eid, MIN(occurred_at) AS keep_from
+         FROM (
+             SELECT entity_id, occurred_at,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY entity_id
+                        ORDER BY occurred_at DESC, id DESC
+                    ) AS rn
+             FROM state_transitions
+         )
+         WHERE rn <= ?2
+         GROUP BY entity_id
+     )
+     DELETE FROM state_transitions
+     WHERE occurred_at < ?1
+       AND occurred_at < COALESCE(
+             (SELECT keep_from FROM keep WHERE eid = entity_id), ?1)";
+
+fn cutoff_text(period: RetentionPeriod, at: Timestamp) -> String {
+    sentinel::time::to_rfc3339(period.cutoff(at).expect("a finite period"))
+}
+
+async fn ids(store: &SqliteStore, table: &str) -> Vec<String> {
+    sqlx::query_scalar::<_, String>(&format!("SELECT id FROM {table} ORDER BY id"))
+        .fetch_all(store.pool())
+        .await
+        .expect("ids")
+}
+
+/// Run the old single-transaction prune, read what it would leave behind, and
+/// roll it back. Returns (observations deleted, transitions deleted, surviving
+/// observation ids, surviving transition ids).
+async fn reference_prune(
+    store: &SqliteStore,
+    config: &RetentionConfig,
+    at: Timestamp,
+) -> (u64, u64, Vec<String>, Vec<String>) {
+    let keep = i64::from(config.keep_per_entity.max(sentinel::persistence::MIN_KEEP_PER_ENTITY));
+    let mut tx = store.pool().begin().await.expect("begin");
+    sqlx::query(
+        "DELETE FROM incidents
+             WHERE status IN ('resolved', 'reset') AND ended_at IS NOT NULL AND ended_at < ?",
+    )
+    .bind(cutoff_text(config.resolved_incidents, at))
+    .execute(&mut *tx)
+    .await
+    .expect("incidents");
+    sqlx::query(
+        "DELETE FROM diagnoses
+             WHERE created_at < ?
+               AND (incident_id IS NULL OR incident_id NOT IN (SELECT id FROM incidents))",
+    )
+    .bind(cutoff_text(config.diagnoses, at))
+    .execute(&mut *tx)
+    .await
+    .expect("diagnoses");
+    let observations = sqlx::query(REFERENCE_OBSERVATIONS)
+        .bind(cutoff_text(config.observations, at))
+        .bind(keep)
+        .execute(&mut *tx)
+        .await
+        .expect("observations")
+        .rows_affected();
+    let transitions = sqlx::query(REFERENCE_TRANSITIONS)
+        .bind(cutoff_text(config.transitions, at))
+        .bind(keep)
+        .execute(&mut *tx)
+        .await
+        .expect("transitions")
+        .rows_affected();
+    let kept_observations = sqlx::query_scalar::<_, String>("SELECT id FROM observations ORDER BY id")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("observation ids");
+    let kept_transitions = sqlx::query_scalar::<_, String>("SELECT id FROM state_transitions ORDER BY id")
+        .fetch_all(&mut *tx)
+        .await
+        .expect("transition ids");
+    tx.rollback().await.expect("rollback");
+    (observations, transitions, kept_observations, kept_transitions)
+}
+
+/// A store exercising every rule and edge at once, with a fixed clock so that
+/// rows meant to share a timestamp really do.
+async fn rich_fixture(base: Timestamp) -> SqliteStore {
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    store.ensure_environment("lab").await.expect("environment");
+    for name in ["n1", "n2", "n3", "n4"] {
+        let entity =
+            ManagedEntity::new("lab", EntityType::Host, name).with_discovery_source(DiscoverySource::StaticConfig);
+        store.save_entity(&entity).await.expect("entity");
+    }
+    let at = |days: i64, hours: i64| base - chrono::Duration::days(days) - chrono::Duration::hours(hours);
+    let obs = |name: &str, when: Timestamp| {
+        Observation::new(PROBE.into(), host(name), ProbeStatus::Ok).with_times(when, when)
+    };
+
+    let mut all = Vec::new();
+    // n1: recent rows inside the window, then old rows in ties of five.
+    all.extend((0..40).map(|i| obs("n1", at(0, i))));
+    all.extend((0..150).map(|i| obs("n1", at(30 + i / 5, 0))));
+    // n2: exactly the floor, all old. Nothing may go.
+    all.extend((0..32).map(|i| obs("n2", at(300 + i, 0))));
+    // n3: fewer than the floor.
+    all.extend((0..10).map(|i| obs("n3", at(300 + i, 0))));
+    // n4: all old, in ties of three, so the 33rd newest ties with the 32nd.
+    all.extend((0..60).map(|i| obs("n4", at(400 + i / 3, 0))));
+    store.ingest_observations(&all).await.expect("ingest");
+
+    let n1_old: Vec<_> = all
+        .iter()
+        .filter(|o| o.target_entity == host("n1"))
+        .skip(100)
+        .map(|o| o.id)
+        .collect();
+    let n4_old: Vec<_> = all
+        .iter()
+        .filter(|o| o.target_entity == host("n4"))
+        .skip(50)
+        .map(|o| o.id)
+        .collect();
+
+    // An open incident cites evidence directly.
+    let mut open = Incident::open("open", Severity::Critical);
+    open.started_at = at(400, 0);
+    open.evidence.extend([n1_old[0], n4_old[0]]);
+    // ... and through an old diagnosis that stays with it.
+    let mut kept = Diagnosis::new(
+        sentinel::diagnosis::kind::SLURM_ONLY_DEGRADATION,
+        "rule",
+        Confidence::High,
+    );
+    kept.created_at = at(400, 0);
+    kept.evidence.push(n1_old[1]);
+    open.add_diagnosis(kept);
+    store.save_incident("lab", &open).await.expect("open incident");
+
+    // A long-resolved incident is pruned first, releasing what it cited.
+    let mut resolved = Incident::open("resolved", Severity::Warning);
+    resolved.started_at = at(400, 0);
+    resolved.evidence.push(n1_old[2]);
+    let mut released = Diagnosis::new(
+        sentinel::diagnosis::kind::SLURM_ONLY_DEGRADATION,
+        "rule",
+        Confidence::High,
+    );
+    released.created_at = at(400, 0);
+    released.evidence.push(n4_old[1]);
+    resolved.add_diagnosis(released);
+    resolved.resolve();
+    resolved.ended_at = Some(at(399, 0));
+    store.save_incident("lab", &resolved).await.expect("resolved incident");
+
+    for (name, count, group) in [("n1", 100, 3), ("n2", 20, 1)] {
+        for i in 0..count {
+            let mut transition = StateTransition::new(
+                host(name),
+                Some(StateComponent::Host),
+                Health::Healthy,
+                Health::Unavailable,
+            );
+            transition.at = at(400 + i / group, 0);
+            store.save_state_transition(&transition).await.expect("transition");
+        }
+    }
+    store
+}
+
+#[tokio::test]
+async fn batched_pruning_deletes_exactly_what_the_single_statement_did() {
+    for keep_per_entity in [0, 45] {
+        for rows in [1, 3, 7, 10_000] {
+            let base = now();
+            let store = rich_fixture(base).await;
+            let config = RetentionConfig {
+                observations: parse("14d"),
+                transitions: parse("1d"),
+                resolved_incidents: parse("180d"),
+                diagnoses: parse("1d"),
+                keep_per_entity,
+                ..RetentionConfig::default()
+            };
+
+            let (observations, transitions, kept_observations, kept_transitions) =
+                reference_prune(&store, &config, base).await;
+            assert!(observations > 0 && transitions > 0, "the fixture prunes nothing");
+
+            let batching = PruneBatching {
+                rows,
+                pause: Duration::ZERO,
+            };
+            let dry = store
+                .prune_at_with(&config, base, PruneMode::DryRun, batching)
+                .await
+                .expect("dry run");
+            let outcome = store
+                .prune_at_with(&config, base, PruneMode::Delete, batching)
+                .await
+                .expect("prune");
+
+            let case = format!("keep_per_entity={keep_per_entity} rows={rows}");
+            assert_eq!(dry, outcome, "{case}: dry run disagreed");
+            assert_eq!(outcome.observations, observations, "{case}");
+            assert_eq!(outcome.transitions, transitions, "{case}");
+            assert_eq!(outcome.incidents, 1, "{case}");
+            assert_eq!(outcome.diagnoses, 1, "{case}");
+            assert_eq!(ids(&store, "observations").await, kept_observations, "{case}");
+            assert_eq!(ids(&store, "state_transitions").await, kept_transitions, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pruning_lets_other_writers_in_between_batches() {
+    // One entity with a hundred thousand expired rows, pruned while another
+    // connection keeps writing with a short busy timeout. With BATCH raised
+    // past ROWS (one unbounded delete, as before) the first concurrent write
+    // fails with `database is locked`; with bounded batches every write lands.
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    const ROWS: i64 = 100_000;
+    const BATCH: u32 = 2_000;
+    const BUSY_TIMEOUT_MS: u64 = 500;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("sentinel.db");
+    let store = SqliteStore::open(&path).await.expect("store");
+    store.ensure_environment("lab").await.expect("environment");
+    let entity = ManagedEntity::new("lab", EntityType::Host, "n1").with_discovery_source(DiscoverySource::StaticConfig);
+    store.save_entity(&entity).await.expect("entity");
+    // Generated in SQL: inserting a hundred thousand rows one by one would
+    // dominate the test's run time. Every row is a month old or more.
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1),
+              t(i, ts) AS (SELECT i, strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 days', '-' || i || ' seconds') || '000Z' FROM n)
+         INSERT INTO observations (id, probe_id, target_entity_id, started_at, finished_at, duration_ms, status,
+                                   payload, ingested_at)
+         SELECT 'obs-' || i, 'probe', ?2,
+                ts, ts, 1, 'ok', '{\"filler\":\"' || hex(randomblob(64)) || '\"}', ts
+         FROM t",
+    )
+    .bind(ROWS)
+    .bind(entity.id.to_string())
+    .execute(store.pool())
+    .await
+    .expect("synthetic observations");
+
+    // Another writer, on its own connection, with a busy timeout far shorter
+    // than the whole pass takes.
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+    let writer = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("writer");
+
+    let pruning = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            let batching = PruneBatching {
+                rows: BATCH,
+                pause: sentinel::persistence::PRUNE_BATCH_PAUSE,
+            };
+            store
+                .prune_at_with(&keeping("14d"), now(), PruneMode::Delete, batching)
+                .await
+        })
+    };
+
+    let mut writes_during_prune = 0;
+    let mut i = 0;
+    while !pruning.is_finished() {
+        let started = std::time::Instant::now();
+        sqlx::query("INSERT INTO environments (name, display_name, created_at) VALUES (?1, ?1, '')")
+            .bind(format!("probe-env-{i}"))
+            .execute(&writer)
+            .await
+            .unwrap_or_else(|e| panic!("write {i} failed while pruning after {:?}: {e}", started.elapsed()));
+        i += 1;
+        if !pruning.is_finished() {
+            writes_during_prune += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let outcome = pruning.await.expect("join").expect("prune");
+    assert_eq!(outcome.observations, ROWS as u64 - 32, "{outcome}");
+    assert!(
+        writes_during_prune >= 3,
+        "only {writes_during_prune} writes completed while pruning; the pass held the lock throughout"
+    );
 }

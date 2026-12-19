@@ -364,11 +364,12 @@ impl DiagnosisRule for ResourceConfigurationMismatch {
                 continue;
             }
 
-            let diagnosis_type = if configured_gpus.is_some() && observed_gpus.is_some() && mismatches.len() == 1 {
-                kind::GPU_CONFIGURATION_MISMATCH
-            } else {
-                kind::RESOURCE_CONFIGURATION_MISMATCH
-            };
+            let diagnosis_type =
+                if configured_gpus.zip(observed_gpus).is_some_and(|(a, b)| a != b) && mismatches.len() == 1 {
+                    kind::GPU_CONFIGURATION_MISMATCH
+                } else {
+                    kind::RESOURCE_CONFIGURATION_MISMATCH
+                };
 
             let mut actions = vec![node_details(context, host), guide::entity(host)];
             if configured_gpus.zip(observed_gpus).is_some_and(|(a, b)| a != b) {
@@ -769,6 +770,21 @@ mod tests {
         assert_eq!(diagnoses.len(), 1);
         assert!(diagnoses[0].is(kind::GPU_CONFIGURATION_MISMATCH));
         assert!(diagnoses[0].summary.contains("設定が4台"), "{}", diagnoses[0].summary);
+    }
+
+    #[test]
+    fn a_cpu_only_mismatch_with_matching_gpus_is_a_resource_fault() {
+        let world = World::new()
+            .with_host("node-a")
+            .with_hardware("node-a", serde_json::json!({"gpus": 4, "cpus": 32}))
+            .slurm_node(
+                "node-a",
+                ProbeStatus::Ok,
+                serde_json::json!({"configured_gpu_count": 4, "cpu_total": 64}),
+            );
+        let diagnoses = world.evaluate(&ResourceConfigurationMismatch);
+        assert_eq!(diagnoses.len(), 1);
+        assert!(diagnoses[0].is(kind::RESOURCE_CONFIGURATION_MISMATCH));
     }
 
     #[test]

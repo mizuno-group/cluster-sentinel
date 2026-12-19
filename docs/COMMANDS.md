@@ -504,3 +504,13 @@ cronから健全性を見る（異常ならexit 2）
 ```bash
 sudo -u sentinel sentinel status > /dev/null || echo "cluster-sentinel: 異常あり"
 ```
+
+## Checking observation freshness
+
+In v1.0.8, `sentinel status --json` includes `last_observed_at` on each
+entity with observations. Each key is a probe ID such as `host.metrics`
+and the value is its latest finish time in RFC 3339 format. A missing key
+means there is no stored sample. Check health, maintenance windows and
+incidents separately. A failed observation also updates its timestamp.
+Use `sentinel peers --json` to check assignments and `sentinel audit --json`
+to find silent probes. A healthy summary alone does not confirm coverage.

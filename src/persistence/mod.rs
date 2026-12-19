@@ -15,7 +15,7 @@ mod sqlite;
 
 pub use observations::IngestOutcome;
 pub use reset::StateReset;
-pub use retention::{PruneMode, PruneOutcome, MIN_KEEP_PER_ENTITY};
+pub use retention::{PruneBatching, PruneMode, PruneOutcome, MIN_KEEP_PER_ENTITY, PRUNE_BATCH_PAUSE, PRUNE_BATCH_ROWS};
 pub(crate) use sqlite::open_sqlite_pool;
 pub use sqlite::SqliteStore;
 
@@ -49,6 +49,24 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
+}
+
+impl StoreError {
+    /// Whether SQLite gave up waiting for a lock (`SQLITE_BUSY` or
+    /// `SQLITE_LOCKED`, including their extended codes).
+    ///
+    /// Such a failure says nothing about the data, only that another
+    /// connection held the database for longer than the busy timeout, so the
+    /// same work can simply be tried again.
+    pub fn is_busy(&self) -> bool {
+        match self {
+            StoreError::Database(error) => sqlite::sqlite_busy(error),
+            StoreError::Migration(
+                sqlx::migrate::MigrateError::Execute(error) | sqlx::migrate::MigrateError::ExecuteMigration(error, _),
+            ) => sqlite::sqlite_busy(error),
+            _ => false,
+        }
+    }
 }
 
 /// Build a SQLite connection URL that creates the file if it is missing.

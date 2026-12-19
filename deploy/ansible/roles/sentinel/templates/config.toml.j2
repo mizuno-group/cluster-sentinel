@@ -11,6 +11,9 @@ controller_address = "{{ sentinel_controller_address if ':' in sentinel_controll
 spool_path = "/var/lib/sentinel/spool.db"
 listen = "0.0.0.0:7444"
 roles = {{ sentinel_roles | to_json }}
+{% if sentinel_ssh_port | default(none) is not none %}
+ssh_port = {{ sentinel_ssh_port | int }}
+{% endif %}
 {% if sentinel_interface | length > 0 and 'CHANGE-ME' not in sentinel_interface %}
 
 # peer がこの host に到達する NIC。自動検出では site の事実を答えられません。

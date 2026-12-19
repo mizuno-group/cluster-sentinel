@@ -9,7 +9,7 @@
 //! | HTTP API | continuous | agents push observations here |
 //! | Inventory discovery | minutes | shells out to `scontrol`, probes every host |
 //! | Diagnosis and notification | seconds | reads only what is already stored |
-//! | Retention pruning | hours | one delete per data class |
+//! | Retention pruning | hours | bounded delete batches, pausing in between |
 //!
 //! The API listens with TLS when `[tls]` names a certificate and key, and in
 //! plaintext otherwise. Both are bound the same way, so port 0 and host names
@@ -29,6 +29,13 @@ use crate::config::RetentionConfig;
 
 /// How long in-flight requests get to finish when the controller is stopping.
 const GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many times a diagnosis pass or discovery cycle is retried after SQLite
+/// reports the database locked, before the pass is logged as failed.
+const BUSY_RETRIES: u32 = 3;
+
+/// The wait before the first such retry; it doubles for each one after.
+const BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
 
 use crate::notification::{Deduplicator, MaintenanceWindows, NotificationProvider};
 use crate::protocol::ClusterCredential;
@@ -260,8 +267,11 @@ async fn diagnosis_loop(controller: Arc<Mutex<Controller>>, interval: std::time:
     loop {
         ticker.tick().await;
 
-        let mut controller = controller.lock().await;
-        match controller.diagnose_and_correlate().await {
+        let pass = retry_when_busy("diagnosis pass", BUSY_BACKOFF, || {
+            let controller = Arc::clone(&controller);
+            async move { controller.lock().await.diagnose_and_correlate().await }
+        });
+        match pass.await {
             Ok((diagnoses, update)) => {
                 if !update.is_empty() {
                     tracing::debug!(
@@ -350,8 +360,11 @@ async fn discovery_loop(controller: Arc<Mutex<Controller>>, interval: std::time:
         ticker.tick().await;
         tokio::time::sleep(jitter).await;
 
-        let mut controller = controller.lock().await;
-        match controller.discover_once().await {
+        let cycle = retry_when_busy("discovery cycle", BUSY_BACKOFF, || {
+            let controller = Arc::clone(&controller);
+            async move { controller.lock().await.discover_once().await }
+        });
+        match cycle.await {
             Ok(report) => {
                 if !report.all_providers_ok() {
                     for failure in report.failures() {
@@ -372,6 +385,47 @@ async fn discovery_loop(controller: Arc<Mutex<Controller>>, interval: std::time:
             // A failed cycle must never end the loop: the next one may succeed,
             // and a monitoring daemon that gives up during an outage is useless.
             Err(error) => tracing::error!(%error, "discovery cycle failed"),
+        }
+    }
+}
+
+/// Run `pass`, retrying it a few times if it fails only because the database
+/// was locked.
+///
+/// The busy timeout already waits 10 seconds for a lock, so reaching this
+/// means a long write (a large prune, a `VACUUM`, another process) or a
+/// read transaction that could not be upgraded to a write (`SQLITE_BUSY_SNAPSHOT`,
+/// which SQLite reports at once). Either is transient, and failing the whole
+/// pass would leave incidents stale until the next tick, or every tick if the
+/// contention is periodic. Any other error is returned at once, unchanged.
+///
+/// `pass` is called afresh for each attempt, so it should take whatever locks
+/// it needs itself: nothing is held across the backoff.
+async fn retry_when_busy<T, F, Fut>(
+    what: &'static str,
+    backoff: std::time::Duration,
+    mut pass: F,
+) -> Result<T, crate::persistence::StoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::persistence::StoreError>>,
+{
+    let mut wait = backoff;
+    let mut attempt = 0;
+    loop {
+        match pass().await {
+            Err(error) if error.is_busy() && attempt < BUSY_RETRIES => {
+                attempt += 1;
+                tracing::warn!(
+                    %error,
+                    attempt,
+                    retry_in_ms = wait.as_millis() as u64,
+                    "{what} found the database locked; retrying"
+                );
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+            }
+            result => return result,
         }
     }
 }
@@ -635,5 +689,106 @@ mod tests {
             std::time::Duration::ZERO
         );
         assert_eq!(jitter_for(std::time::Duration::ZERO), std::time::Duration::ZERO);
+    }
+
+    /// A real `database is locked` error, produced by writing from a second
+    /// connection, with no busy timeout, while the first holds the write lock.
+    struct LockedDatabase {
+        _dir: tempfile::TempDir,
+        _holder: sqlx::Transaction<'static, sqlx::Sqlite>,
+        writer: sqlx::SqlitePool,
+    }
+
+    impl LockedDatabase {
+        async fn new() -> Self {
+            use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+            let dir = tempfile::tempdir().expect("tempdir");
+            let options = SqliteConnectOptions::new()
+                .filename(dir.path().join("locked.db"))
+                .create_if_missing(true)
+                .busy_timeout(std::time::Duration::ZERO);
+            let holder = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options.clone())
+                .await
+                .expect("holder");
+            sqlx::query("CREATE TABLE t (x INTEGER)")
+                .execute(&holder)
+                .await
+                .expect("table");
+            let mut tx = holder.begin().await.expect("begin");
+            sqlx::query("INSERT INTO t VALUES (1)")
+                .execute(&mut *tx)
+                .await
+                .expect("take the write lock");
+            let writer = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .expect("writer");
+            Self {
+                _dir: dir,
+                _holder: tx,
+                writer,
+            }
+        }
+
+        async fn busy(&self) -> crate::persistence::StoreError {
+            let error = sqlx::query("INSERT INTO t VALUES (2)")
+                .execute(&self.writer)
+                .await
+                .expect_err("the database is locked");
+            crate::persistence::StoreError::from(error)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_finds_the_database_locked_is_retried() {
+        let locked = LockedDatabase::new().await;
+        assert!(locked.busy().await.is_busy());
+
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let result = retry_when_busy("test pass", std::time::Duration::from_millis(1), || async {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt < 2 {
+                Err(locked.busy().await)
+            } else {
+                Ok(attempt)
+            }
+        })
+        .await;
+
+        assert_eq!(result.expect("the third attempt succeeds"), 2);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_stays_locked_fails_after_a_bounded_number_of_retries() {
+        let locked = LockedDatabase::new().await;
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let result: Result<(), _> = retry_when_busy("test pass", std::time::Duration::from_millis(1), || async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(locked.busy().await)
+        })
+        .await;
+
+        assert!(result.expect_err("still locked").is_busy());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), BUSY_RETRIES + 1);
+    }
+
+    #[tokio::test]
+    async fn other_failures_are_not_retried() {
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let result: Result<(), _> = retry_when_busy("test pass", std::time::Duration::from_millis(1), || async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::persistence::StoreError::Decode {
+                kind: "thing",
+                detail: "bad".into(),
+            })
+        })
+        .await;
+
+        assert!(!result.expect_err("fails").is_busy());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

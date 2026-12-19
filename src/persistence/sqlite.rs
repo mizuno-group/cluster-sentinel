@@ -180,6 +180,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retention_can_look_up_cited_observations_by_id() {
+        // Pruning asks "is this observation cited?" for every row it deletes;
+        // without these the evidence tables are scanned once per batch.
+        let store = SqliteStore::open_in_memory().await.expect("open");
+        let indexes: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .fetch_all(store.pool())
+            .await
+            .expect("query");
+        for expected in [
+            "idx_diagnosis_evidence_observation",
+            "idx_incident_evidence_observation",
+        ] {
+            assert!(indexes.iter().any(|i| i == expected), "missing index {expected}");
+        }
+    }
+
+    #[tokio::test]
     async fn every_core_table_from_the_specification_exists() {
         let store = SqliteStore::open_in_memory().await.expect("open");
         let rows = sqlx::query("SELECT name FROM sqlite_master WHERE type = 'table'")

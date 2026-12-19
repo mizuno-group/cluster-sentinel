@@ -53,6 +53,10 @@ pub struct EntityStatus {
     /// CLI -- during an upgrade, the one question being asked. A mixed fleet
     /// is normal mid-upgrade and a surprise afterwards.
     pub agent_version: Option<String>,
+    /// Latest observation finish time by probe in status JSON. A timestamp
+    /// proves activity, even if the probe reported a failure.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_observed_at: BTreeMap<String, String>,
     /// Inventory lifecycle.
     pub lifecycle: String,
     /// Capabilities in force.
@@ -273,6 +277,7 @@ fn describe(entity: &ManagedEntity, state: Option<&EntityState>) -> EntityStatus
             .and_then(|a| a.get("version"))
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        last_observed_at: BTreeMap::new(),
         lifecycle: entity.lifecycle_state.as_str().to_string(),
         capabilities: entity.capabilities.iter().map(|c| c.as_str().to_string()).collect(),
     }
@@ -309,9 +314,11 @@ pub async fn load_report_with(
     let states = store.load_entity_states(environment).await?;
     let incidents = store.load_active_incidents(environment).await?;
 
+    let mut report = StatusReport::build(environment, &inventory, &states);
     let silent = match config {
         Some(config) => {
             let last_seen = store.probe_last_seen(environment).await?;
+            attach_probe_times(&mut report, &last_seen);
             let observed = crate::audit::observed_entities(&inventory, config);
             crate::audit::summary(&crate::audit::silent_probes(
                 &inventory,
@@ -326,10 +333,21 @@ pub async fn load_report_with(
 
     let maintenance = store.load_maintenance_windows(environment).await?;
 
-    Ok(StatusReport::build(environment, &inventory, &states)
+    Ok(report
         .with_incidents(&incidents, &inventory)
         .with_maintenance(&maintenance, &inventory)
         .with_silent_probes(silent))
+}
+
+/// Reuse the audit query so monitoring clients need no per-host SQL reads.
+fn attach_probe_times(report: &mut StatusReport, seen: &BTreeMap<(EntityId, String), crate::time::Timestamp>) {
+    let mut rows: BTreeMap<_, _> = report.entities.iter_mut().map(|row| (row.id.clone(), row)).collect();
+    for ((id, probe), time) in seen {
+        if let Some(row) = rows.get_mut(&id.to_string()) {
+            row.last_observed_at
+                .insert(probe.clone(), crate::time::to_rfc3339(*time));
+        }
+    }
 }
 
 /// Render a status report as text.
@@ -576,6 +594,22 @@ mod tests {
             report.is_healthy(),
             "unknown is not a problem to escalate, but it is not health either"
         );
+    }
+
+    #[test]
+    fn timestamps_belong_only_to_the_entity_that_was_observed() {
+        let a = ManagedEntity::new("lab", EntityType::Host, "a");
+        let b = ManagedEntity::new("lab", EntityType::Host, "b");
+        let now = crate::time::now();
+        let seen = BTreeMap::from([((a.id, "host.metrics".to_string()), now)]);
+        let mut report = StatusReport::build("lab", &inventory_with(vec![a, b]), &BTreeMap::new());
+        attach_probe_times(&mut report, &seen);
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(
+            json["entities"][0]["last_observed_at"]["host.metrics"],
+            crate::time::to_rfc3339(now)
+        );
+        assert!(json["entities"][1].get("last_observed_at").is_none());
     }
 
     #[test]

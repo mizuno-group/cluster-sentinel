@@ -91,7 +91,7 @@ fn unit(description: &str, exec_start: &str, writable: &[&str], token: &Path) ->
         "\
 [Unit]
 Description={description}
-Documentation=https://github.com/Lzh-Function/cluster-sentinel
+Documentation=https://github.com/mizuno-group/cluster-sentinel
 After=network-online.target
 Wants=network-online.target
 

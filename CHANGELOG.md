@@ -3,6 +3,20 @@
 本プロジェクトは開発段階単位で構築されています
 （[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) §94）。
 
+## v1.0.8
+
+* Refresh agent registration when the observed GPU count first arrives or changes.
+* Expose each probe's last observation timestamp in machine-readable status reports.
+* Distinguish a CPU count fault from a GPU mismatch when both GPU counts agree.
+* Use the group release repository for agent downloads.
+
+* pruneでobservationとstate transitionを2000件ずつに分けて削除するようにしました。分割した削除はそれぞれ別のトランザクションで実行し、間に100 ms待ちます。大きなdatabaseでwrite lockを数十秒持ち続け、診断と検出が`database is locked`で失敗し、障害の記録が更新されなくなる問題を修正しました。
+* pruneでentityごとに残す件数の境目を、表全体の並べ替えではなくentityごとのインデックスで求めるようにしました。削除される記録は以前と同じです。
+* 診断と検出の処理がdatabaseのlockで失敗した場合、間隔を空けて3回までやり直します。
+* `sentinel prune --dry-run`は、件数を正しく数えるために全体を1つのトランザクションで実行してrollbackします。大きなdatabaseではcontrollerを停止して実行してください。
+* 参照されているobservationを確認するため、diagnosisとincidentの根拠の表にインデックスを追加しました（migration 0006）。根拠の表は小さいため、更新後の初回起動はすぐに終わります。
+* ホスト数が多い場合の容量の目安と、observationの保持期間を短くする推奨を設定ガイドに追加しました。運用ガイドには、`database is locked`が出て障害の記録が更新されない場合の対処を追加しました。
+
 ## v1.0.7
 
 * 最新の観測を取得するSQLとインデックスを変更しました。診断のたびに過去の観測全体を並べ替える処理をなくし、controllerへの送信が滞る原因を減らします。
